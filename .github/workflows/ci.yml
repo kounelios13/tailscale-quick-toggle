@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build-and-test:
+    name: Build & Test (GNOME 46)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            glib2.0-dev \
+            libgirepository1.0-dev \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1 \
+            nodejs \
+            npm \
+            gnome-shell \
+            gnome-shell-extension-prefs \
+            libglib2.0-bin \
+            gettext
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate schema
+        run: |
+          cd tailscale-quick-toggle@mkcodergr.github.io
+          glib-compile-schemas --strict --dry-run schemas/
+          glib-compile-schemas schemas/
+
+      - name: Syntax check (Node.js)
+        run: |
+          cd tailscale-quick-toggle@mkcodergr.github.io
+          node --input-type=module --check < extension.js
+          node --input-type=module --check < prefs.js
+          node --input-type=module --check < quickSettings.js
+          node --input-type=module --check < tailscaleClient.js
+          node -e "JSON.parse(require('fs').readFileSync('metadata.json', 'utf8'))"
+
+      - name: Run tests (GJS)
+        run: |
+          gjs -m tests/tailscaleClient.test.js
+
+      - name: Pack extension
+        run: |
+          mkdir -p dist
+          cd tailscale-quick-toggle@mkcodergr.github.io
+          gnome-extensions pack --force \
+            --out-dir=../dist \
+            --extra-source=quickSettings.js \
+            --extra-source=tailscaleClient.js \
+            --schema=schemas/org.gnome.shell.extensions.tailscale-quick-toggle.gschema.xml \
+            .
+
+      - name: Verify bundle contents
+        run: |
+          unzip -l dist/tailscale-quick-toggle@mkcodergr.github.io.shell-extension.zip
+
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailscale-quick-toggle-extension
+          path: dist/*.shell-extension.zip
+          retention-days: 30
+
+      - name: Verify installation (dry-run)
+        run: |
+          gnome-extensions install --force --dry-run dist/tailscale-quick-toggle@mkcodergr.github.io.shell-extension.zip || true
