@@ -1,0 +1,21 @@
+# Build artifacts
+dist/
+tailscale-quick-toggle@mkcodergr.github.io/schemas/gschemas.compiled
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
