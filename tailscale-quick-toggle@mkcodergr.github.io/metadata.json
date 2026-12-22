@@ -2,7 +2,7 @@
   "uuid": "tailscale-quick-toggle@mkcodergr.github.io",
   "name": "Tailscale Quick Toggle",
   "description": "Quick Settings control for Tailscale: direct connection, dedicated exit node, or disconnected.",
-  "version": 1,
+  "version-name": "0.1.0",
   "shell-version": ["46"],
   "settings-schema": "org.gnome.shell.extensions.tailscale-quick-toggle",
   "gettext-domain": "tailscale-quick-toggle"

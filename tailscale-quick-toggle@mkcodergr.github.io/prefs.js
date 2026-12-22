@@ -1,17 +1,18 @@
-'use strict';
-
 import Gio from 'gi://Gio';
 import Gtk from 'gi://Gtk';
 import Adw from 'gi://Adw';
 
-import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import {ExtensionPreferences, gettext as _} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-import { TailscaleClient, nodeMatchesPeer, nodeIsKnownExitNode } from './tailscaleClient.js';
-
-function peerLabel(peer) {
-    const address = peer.ips?.[0] ?? peer.dnsName ?? peer.hostname;
-    return peer.hostname ? `${peer.hostname} (${address})` : address;
-}
+import {
+    TailscaleClient,
+    findExitNodePeer,
+    formatPeerLabel,
+    isCancelledError,
+    normalizeExitNode,
+    suggestExitNode,
+    validateExitNode,
+} from './tailscaleClient.js';
 
 export default class TailscaleQuickTogglePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -19,6 +20,9 @@ export default class TailscaleQuickTogglePreferences extends ExtensionPreference
         const client = new TailscaleClient();
         let closed = false;
         let status = null;
+        let statusError = null;
+        let suggestedNode = null;
+        let syncingEntry = false;
 
         window.set_title(_('Tailscale Quick Toggle'));
         window.set_default_size(560, 520);
@@ -39,6 +43,7 @@ export default class TailscaleQuickTogglePreferences extends ExtensionPreference
         const entryRow = new Adw.EntryRow({
             title: _('Exit node IP or hostname'),
             text: settings.get_string('exit-node'),
+            show_apply_button: true,
         });
         exitGroup.add(entryRow);
 
@@ -47,53 +52,119 @@ export default class TailscaleQuickTogglePreferences extends ExtensionPreference
             subtitle: _('Checking available exit nodes…'),
             use_markup: false,
         });
+
+        const useDetectedButton = new Gtk.Button({
+            label: _('Use detected'),
+            valign: Gtk.Align.CENTER,
+            visible: false,
+        });
+        validationRow.add_suffix(useDetectedButton);
         exitGroup.add(validationRow);
 
+        const updateSuggestedButton = currentValue => {
+            const show = !!suggestedNode && currentValue !== suggestedNode;
+            useDetectedButton.visible = show;
+            if (show)
+                useDetectedButton.tooltip_text = `${_('Set exit node to')} ${suggestedNode}`;
+        };
+
         const updateValidation = () => {
-            const value = (entryRow.text ?? '').trim();
+            const {value, valid, error} = validateExitNode(entryRow.text ?? '');
+            updateSuggestedButton(value);
 
             if (!value) {
-                validationRow.subtitle = _(
-                    'No exit node configured. The dedicated exit node action will stay disabled until one is set.'
-                );
+                entryRow.remove_css_class('error');
+                validationRow.subtitle = suggestedNode
+                    ? `${_('No exit node configured. Detected exit node')}: ${suggestedNode}`
+                    : _('No exit node configured. The dedicated exit node action will stay disabled until one is set.');
+                return;
+            }
+
+            if (!valid) {
+                entryRow.add_css_class('error');
+                validationRow.subtitle = error;
+                return;
+            }
+
+            entryRow.remove_css_class('error');
+
+            if (statusError) {
+                validationRow.subtitle =
+                    `${_('Warning: could not query Tailscale')} (${statusError}). ${_('The entry will be used as-is.')}`;
                 return;
             }
 
             if (!status) {
-                validationRow.subtitle = _(
-                    'Warning: Tailscale status is unavailable. The entry will be used as-is.'
-                );
+                validationRow.subtitle = _('Checking available exit nodes…');
+                return;
+            }
+
+            const match = findExitNodePeer(value, status);
+            if (match) {
+                validationRow.subtitle = `${_('Exit node available')}: ${formatPeerLabel(match)}`;
                 return;
             }
 
             const knownPeers = status.exitNodePeers ?? [];
-            const active = status.activeExitNode ?? null;
-            const known = nodeIsKnownExitNode(value, status);
-
-            if (knownPeers.length === 0 && !known) {
+            if (knownPeers.length === 0) {
                 validationRow.subtitle = _(
                     'Warning: no exit node peers were reported by Tailscale. The entry will be used as-is.'
                 );
                 return;
             }
 
-            const match = knownPeers.find(peer => nodeMatchesPeer(value, peer)) ??
-                (active && nodeMatchesPeer(value, active) ? active : null);
+            validationRow.subtitle =
+                `${_('Warning')}: "${value}" ${_('is not advertised as an exit node by any peer. You can still use it.')}`;
+        };
 
-            if (known) {
-                validationRow.subtitle = _('Exit node available: %s').format(
-                    match ? peerLabel(match) : value
-                );
+        const setEntryTextClean = text => {
+            syncingEntry = true;
+            entryRow.text = text;
+            entryRow.show_apply_button = false;
+            entryRow.show_apply_button = true;
+            syncingEntry = false;
+        };
+
+        const persistExitNode = raw => {
+            const {value, valid} = validateExitNode(raw);
+            if (!value) {
+                if (entryRow.text !== '')
+                    setEntryTextClean('');
+                settings.set_string('exit-node', '');
+                updateValidation();
                 return;
             }
 
-            validationRow.subtitle = _(
-                'Warning: "%s" is not advertised as an exit node by any peer. You can still use it.'
-            ).format(value);
+            if (!valid) {
+                updateValidation();
+                return;
+            }
+
+            if (entryRow.text !== value)
+                setEntryTextClean(value);
+            settings.set_string('exit-node', value);
+            updateValidation();
         };
 
-        settings.bind('exit-node', entryRow, 'text', Gio.SettingsBindFlags.DEFAULT);
-        entryRow.connect('notify::text', updateValidation);
+        entryRow.connect('apply', () => persistExitNode(entryRow.text ?? ''));
+        entryRow.connect('notify::text', () => {
+            if (!syncingEntry)
+                updateValidation();
+        });
+
+        useDetectedButton.connect('clicked', () => {
+            if (suggestedNode)
+                persistExitNode(suggestedNode);
+        });
+
+        const exitNodeSettingId = settings.connect('changed::exit-node', () => {
+            const stored = settings.get_string('exit-node');
+            if (normalizeExitNode(entryRow.text ?? '') !== stored) {
+                setEntryTextClean(stored);
+                updateValidation();
+            }
+        });
+
         updateValidation();
 
         const behaviorGroup = new Adw.PreferencesGroup({
@@ -146,6 +217,7 @@ export default class TailscaleQuickTogglePreferences extends ExtensionPreference
 
         window.connect('close-request', () => {
             closed = true;
+            settings.disconnect(exitNodeSettingId);
             client.cancel();
             return false;
         });
@@ -155,32 +227,17 @@ export default class TailscaleQuickTogglePreferences extends ExtensionPreference
                 return;
 
             status = result;
-            const currentValue = (entryRow.text ?? '').trim();
-            if (!currentValue) {
-                const active = result.activeExitNode;
-                const activeAddress = result.activeExitNodeIps?.[0] ??
-                    active?.ips?.[0] ??
-                    active?.dnsName ??
-                    active?.hostname;
-                const firstPeer = result.exitNodePeers?.[0];
-                const detected = activeAddress ??
-                    firstPeer?.ips?.[0] ??
-                    firstPeer?.dnsName ??
-                    firstPeer?.hostname;
-
-                if (detected)
-                    entryRow.text = detected;
-            }
-
+            statusError = null;
+            suggestedNode = suggestExitNode(result);
             updateValidation();
         }).catch(error => {
-            if (closed)
+            if (closed || isCancelledError(error))
                 return;
 
             status = null;
-            validationRow.subtitle = _(
-                'Warning: could not query Tailscale (%s). The entry will be used as-is.'
-            ).format(error.message);
+            statusError = error instanceof Error ? error.message : String(error);
+            suggestedNode = null;
+            updateValidation();
         });
     }
 }

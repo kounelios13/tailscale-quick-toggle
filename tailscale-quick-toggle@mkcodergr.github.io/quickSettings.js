@@ -1,5 +1,3 @@
-'use strict';
-
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Pango from 'gi://Pango';
@@ -8,7 +6,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
+import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+import {
+    isCancelledError,
+    logExtensionError,
+    validateExitNode,
+} from './tailscaleClient.js';
 
 const ICON_ACTIVE = 'network-vpn-symbolic';
 const ICON_OFF = 'network-vpn-disconnected-symbolic';
@@ -17,10 +21,16 @@ const ICON_BUSY = 'network-vpn-acquiring-symbolic';
 const ORNAMENT_ON = PopupMenu.Ornament.DOT;
 const ORNAMENT_OFF = PopupMenu.Ornament.NO_DOT;
 
+const Action = Object.freeze({
+    DIRECT: 'direct',
+    EXIT_NODE: 'exit-node',
+    OFF: 'off',
+});
+
 export const TailscaleToggle = GObject.registerClass({
     GTypeName: 'TailscaleQuickToggleToggle',
 }, class TailscaleToggle extends QuickSettings.QuickMenuToggle {
-    _init(settings, client, openPreferences, onIconChanged) {
+    _init(settings, client, openPreferences) {
         super._init({
             title: 'Tailscale',
             toggleMode: false,
@@ -29,10 +39,10 @@ export const TailscaleToggle = GObject.registerClass({
         this._settings = settings;
         this._client = client;
         this._openPreferences = openPreferences;
-        this._onIconChanged = onIconChanged;
         this._destroyed = false;
         this._busy = false;
         this._refreshing = false;
+        this._requestSeq = 0;
         this._lastStatus = null;
         this._iconName = ICON_OFF;
 
@@ -60,15 +70,15 @@ export const TailscaleToggle = GObject.registerClass({
         this.menu.addMenuItem(this._errorItem);
 
         this._directItem = new PopupMenu.PopupMenuItem(_('Turn on (direct)'));
-        this._directItem.connect('activate', () => this._activate('direct'));
+        this._directItem.connect('activate', () => this._activate(Action.DIRECT));
         this.menu.addMenuItem(this._directItem);
 
         this._exitNodeItem = new PopupMenu.PopupMenuItem(_('Use Dedicated Exit Node'));
-        this._exitNodeItem.connect('activate', () => this._activate('exit-node'));
+        this._exitNodeItem.connect('activate', () => this._activate(Action.EXIT_NODE));
         this.menu.addMenuItem(this._exitNodeItem);
 
         this._offItem = new PopupMenu.PopupMenuItem(_('Turn off (disconnect)'));
-        this._offItem.connect('activate', () => this._activate('off'));
+        this._offItem.connect('activate', () => this._activate(Action.OFF));
         this.menu.addMenuItem(this._offItem);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -89,8 +99,6 @@ export const TailscaleToggle = GObject.registerClass({
     _setIcon(iconName) {
         this._iconName = iconName;
         this.iconName = iconName;
-        if (this._onIconChanged)
-            this._onIconChanged(iconName);
     }
 
     _setStatusText(text) {
@@ -101,12 +109,17 @@ export const TailscaleToggle = GObject.registerClass({
     _updateActionSensitivity() {
         if (this._destroyed)
             return;
+
         const sensitive = !this._busy;
-        const hasExitNode = !!this._settings?.get_string('exit-node').trim();
+        const {valid: hasValidExitNode} = validateExitNode(
+            this._settings?.get_string('exit-node') ?? ''
+        );
+
         this._directItem.setSensitive(sensitive);
-        this._exitNodeItem.setSensitive(sensitive && hasExitNode);
+        this._exitNodeItem.setSensitive(sensitive && hasValidExitNode);
         this._offItem.setSensitive(sensitive);
-        this._settingsItem.setSensitive(sensitive);
+        // Keep Settings accessible even while a CLI action is in flight.
+        this._settingsItem.setSensitive(true);
     }
 
     _setBusy(busy) {
@@ -144,7 +157,7 @@ export const TailscaleToggle = GObject.registerClass({
                     node?.dnsName ||
                     status.activeExitNodeIps[0] ||
                     status.activeExitNodeId;
-                return _('Exit node: %s').format(name);
+                return `${_('Exit node')}: ${name}`;
             }
             return _('Direct (no exit node)');
         }
@@ -154,7 +167,8 @@ export const TailscaleToggle = GObject.registerClass({
         if (status.backendState === 'Starting')
             return _('Starting…');
 
-        return _('Off (%s)').format(status.backendState || _('unknown'));
+        const state = status.backendState || _('unknown');
+        return `${_('Off')} (${state})`;
     }
 
     _applyStatus(status) {
@@ -166,15 +180,19 @@ export const TailscaleToggle = GObject.registerClass({
         this._updateOrnaments(status);
     }
 
-    _applyError(error) {
+    showError(error, context = '') {
+        if (this._destroyed || isCancelledError(error))
+            return;
+
+        logExtensionError(context, error);
+
         const message = error instanceof Error ? error.message : String(error);
-        const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
-        const details = stderr ? `${message} (stderr: ${stderr})` : message;
-        console.error(`[Tailscale Quick Toggle] ${details}`);
+        const lastRunning = !!this._lastStatus?.running;
 
         this._errorItem.label.text = message;
         this._errorItem.visible = true;
-        this._setIcon(ICON_OFF);
+        this.checked = lastRunning;
+        this._setIcon(lastRunning ? ICON_ACTIVE : ICON_OFF);
         this._setStatusText(_('Error (open menu)'));
         this._updateOrnaments(this._lastStatus);
     }
@@ -183,16 +201,17 @@ export const TailscaleToggle = GObject.registerClass({
         if (this._destroyed || this._refreshing || this._busy)
             return;
 
+        const seq = ++this._requestSeq;
         this._refreshing = true;
         try {
             const status = await this._client.getStatus();
-            if (this._destroyed)
+            if (this._destroyed || this._busy || seq !== this._requestSeq)
                 return;
             this._applyStatus(status);
         } catch (error) {
-            if (this._destroyed)
+            if (this._destroyed || isCancelledError(error) || this._busy || seq !== this._requestSeq)
                 return;
-            this._applyError(error);
+            this.showError(error, 'status refresh failed');
         } finally {
             this._refreshing = false;
         }
@@ -202,29 +221,36 @@ export const TailscaleToggle = GObject.registerClass({
         if (this._destroyed || this._busy)
             return;
 
+        const seq = ++this._requestSeq;
         this._setBusy(true);
         try {
             let status;
-            if (action === 'direct') {
+            switch (action) {
+            case Action.DIRECT:
                 status = await this._client.turnOn();
-            } else if (action === 'exit-node') {
+                break;
+            case Action.EXIT_NODE:
                 status = await this._client.useExitNode(
                     this._settings.get_string('exit-node'),
                     this._settings.get_boolean('allow-lan-access')
                 );
-            } else {
+                break;
+            case Action.OFF:
                 status = await this._client.turnOff();
+                break;
+            default:
+                throw new Error(`Unknown Tailscale action: ${action}`);
             }
 
-            if (this._destroyed)
+            if (this._destroyed || seq !== this._requestSeq)
                 return;
             this._setBusy(false);
             this._applyStatus(status);
         } catch (error) {
-            if (this._destroyed)
+            if (this._destroyed || isCancelledError(error) || seq !== this._requestSeq)
                 return;
             this._setBusy(false);
-            this._applyError(error);
+            this.showError(error, `action "${action}" failed`);
         }
     }
 
@@ -239,7 +265,6 @@ export const TailscaleToggle = GObject.registerClass({
         this._settings = null;
         this._client = null;
         this._openPreferences = null;
-        this._onIconChanged = null;
         super.destroy();
     }
 });
@@ -247,55 +272,62 @@ export const TailscaleToggle = GObject.registerClass({
 export const TailscaleIndicator = GObject.registerClass({
     GTypeName: 'TailscaleQuickToggleIndicator',
 }, class TailscaleIndicator extends QuickSettings.SystemIndicator {
-    _init(settings, client, openPreferences) {
+    _init(settings, client, openPreferences, {deferInitialRefresh = false} = {}) {
         super._init();
 
         this._settings = settings;
-        this._client = client;
         this._destroyed = false;
         this._timeoutId = 0;
 
         this._indicator = this._addIndicator();
-        this._indicator.icon_name = ICON_OFF;
-
-        this._toggle = new TailscaleToggle(
-            settings,
-            client,
-            openPreferences,
-            iconName => {
-                if (this._indicator)
-                    this._indicator.icon_name = iconName;
-            }
+        this._toggle = new TailscaleToggle(settings, client, openPreferences);
+        this._iconBinding = this._toggle.bind_property(
+            'icon-name',
+            this._indicator,
+            'icon-name',
+            GObject.BindingFlags.SYNC_CREATE
         );
         this.quickSettingsItems.push(this._toggle);
 
         this._settingsIds = [
-            settings.connect('changed::show-in-quick-settings', () => this._syncVisibility()),
+            settings.connect('changed::show-in-quick-settings', () => this._syncVisibility(true)),
             settings.connect('changed::refresh-interval', () => this._restartTimer()),
         ];
 
-        this._syncVisibility();
         const quickSettingsMenu = Main.panel.statusArea.quickSettings;
         quickSettingsMenu.addExternalIndicator(this);
-        this._restartTimer();
-        this.refreshStatus();
+
+        this._syncVisibility(!deferInitialRefresh);
     }
 
-    _syncVisibility() {
-        if (this._destroyed)
-            return;
-        const visible = this._settings.get_boolean('show-in-quick-settings');
-        for (const item of this.quickSettingsItems)
-            item.visible = visible;
-        this._indicator.visible = visible;
-    }
-
-    _restartTimer() {
+    _stopTimer() {
         if (this._timeoutId) {
             GLib.source_remove(this._timeoutId);
             this._timeoutId = 0;
         }
+    }
+
+    _syncVisibility(triggerRefresh = false) {
         if (this._destroyed)
+            return;
+
+        const visible = this._settings.get_boolean('show-in-quick-settings');
+        for (const item of this.quickSettingsItems)
+            item.visible = visible;
+        this._indicator.visible = visible;
+
+        if (visible) {
+            this._restartTimer();
+            if (triggerRefresh)
+                this.refreshStatus();
+        } else {
+            this._stopTimer();
+        }
+    }
+
+    _restartTimer() {
+        this._stopTimer();
+        if (this._destroyed || !this._settings.get_boolean('show-in-quick-settings'))
             return;
 
         const seconds = Math.max(5, this._settings.get_int('refresh-interval'));
@@ -313,15 +345,21 @@ export const TailscaleIndicator = GObject.registerClass({
         await this._toggle.refresh();
     }
 
+    showError(error, context = '') {
+        if (this._destroyed)
+            return;
+        this._toggle.showError(error, context);
+    }
+
     destroy() {
         if (this._destroyed)
             return;
         this._destroyed = true;
 
-        if (this._timeoutId) {
-            GLib.source_remove(this._timeoutId);
-            this._timeoutId = 0;
-        }
+        this._stopTimer();
+
+        this._iconBinding?.unbind();
+        this._iconBinding = null;
 
         for (const id of this._settingsIds ?? [])
             this._settings.disconnect(id);
@@ -331,11 +369,9 @@ export const TailscaleIndicator = GObject.registerClass({
             item.destroy();
         this.quickSettingsItems = [];
 
-        this._indicator?.destroy();
         this._indicator = null;
         this._toggle = null;
         this._settings = null;
-        this._client = null;
 
         super.destroy();
     }
